@@ -88,7 +88,21 @@ try {
     $p = Start-Process -FilePath $iexpress -ArgumentList '/N /Q wattcha-instalador.sed' -WorkingDirectory $build -Wait -PassThru
     if (-not (Test-Path $exe)) { Falhar ('o iexpress nao gerou o instalador (codigo ' + $p.ExitCode + ')') }
     Copy-Item -Path $exe -Destination (Join-Path $saida 'Wattcha-Instalador.exe') -Force
-    Write-Host ('Instalador refeito: wattcha\Wattcha-Instalador.exe (' + (Get-Item $exe).Length + ' bytes)')
+    $publicExe = Join-Path $saida 'Wattcha-Instalador.exe'
+    $instHash = (Get-FileHash -LiteralPath $publicExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $signature = Get-AuthenticodeSignature -LiteralPath $publicExe -ErrorAction Stop
+    $signed = $signature.Status -eq 'Valid'
+    $receipt = [ordered]@{ versao = $versao; arquivo = 'Wattcha-Instalador.exe'; bytes = (Get-Item -LiteralPath $publicExe).Length;
+        sha256 = $instHash; authenticode = [string]$signature.Status }
+    $receiptPath = Join-Path $saida 'instalador.json'
+    $receiptStage = Join-Path $saida ('.instalador-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($receiptStage, ($receipt | ConvertTo-Json -Compress), $utf8SemBom)
+        if ([IO.File]::Exists($receiptPath)) { [IO.File]::Replace($receiptStage,$receiptPath,[NullString]::Value) }
+        else { [IO.File]::Move($receiptStage,$receiptPath) }
+    } finally { if ([IO.File]::Exists($receiptStage)) { [IO.File]::Delete($receiptStage) } }
+    Write-Host ('SHA-256 instalador: ' + $instHash + ' | Authenticode: ' + $signature.Status)
+    if (-not $signed) { Write-Warning 'Instalador sem Authenticode valido. Nao o anuncie como assinado; distribua o SHA-256 por um canal confiavel independente.' }
 } finally {
     Remove-Item -Path $build -Recurse -Force -ErrorAction SilentlyContinue
 }

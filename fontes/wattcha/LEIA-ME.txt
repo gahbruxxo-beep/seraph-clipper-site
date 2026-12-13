@@ -29,3 +29,38 @@ Para publicar uma versao nova:
 O .gitattributes (wattcha/* -text) impede conversao de quebras de linha nos arquivos publicados.
 O .sed da fonte usa C:\PASTA-DE-BUILD\ como marcador; o publicar-wattcha.ps1 troca pela pasta temporaria.
 Ate a versao 1.0.2 o app procurava atualizacoes no servidor da radio; a 1.0.3 foi publicada la tambem como ponte.
+
+
+Wattcha 1.0.5 - conferencias antes de distribuir
+=================================================
+- Instalador e atualizacao sao coisas diferentes. O EXE IExpress nao e assinado
+  pelo script de empacotamento. A assinatura da atualizacao do PowerShell nao
+  comprova a procedencia do EXE inicial. Se tiver processo proprio de Authenticode,
+  assine o EXE antes da publicacao e calcule novamente o recibo do arquivo final.
+- O empacotamento calcula wattcha\instalador.json (hash SHA-256 e estado
+  Authenticode) para os bytes finais que ele produziu. Mostre o estado real no
+  site e disponibilize o mesmo SHA-256 tambem por canal confiavel independente.
+  Hash obtido do mesmo lugar comprometido nao autentica a origem.
+- Antes de abrir o EXE, obtenha o SHA-256 de fonte independente confiavel e rode:
+  powershell -File Verificar-Instalador.ps1 -Arquivo .\Wattcha-Instalador.exe -Sha256Confiavel <hash>
+  O verificador nao inicia nem modifica o instalador.
+- Atualizacao atomica: o instalador anterior nao precisa ser baixado de novo
+  se a troca falhar. Se a versao nova nao abrir, feche o Wattcha por completo,
+  use a pasta %LOCALAPPDATA%\Programs\Wattcha e preserve Wattcha.ps1 com outro
+  nome; copie a versao previamente instalada de Wattcha.ps1.bak para Wattcha.ps1.
+  Use somente o .bak criado pelo proprio Wattcha, nao um arquivo de origem externa.
+- Limpeza: confira o plano; se houver falhas, revise a lista ao final. So arquivos
+  com mais de 7 dias. A Lixeira nunca faz parte de um perfil predefinido.
+- Energia: esta versao nao altera o tempo de desligamento de discos. Uma versao
+  anterior que ja alterou esse tempo nao salvou seu valor; o Wattcha avisa e
+  nao alega recuperar esse ajuste historico.
+- Tomada e CPU em watts sao estimativas. Sensor NVIDIA (quando disponivel)
+  mostra a soma das GPUs que retornaram medidas. Ajuste da tomada (%):
+  com um medidor externo estavel, use 100 x watts reais / watts estimados.
+  O limite aceito e 50 a 200; 100 nao muda a estimativa.
+- Hibernacao: agenda valida o cadastro das duas tarefas e tenta restaurar
+  as anteriores em caso de erro. Acordar nao e garantido: a politica de
+  temporizadores, energia e firmware permanecem sob controle do Windows/PC.
+- Rotina offline: powershell -NoProfile -File .\tests\Wattcha-Fixtures.ps1.
+  Nao execute a interface nem o instalador no PC da auditoria. Validacao de
+  interface, wake timer, instalacao e assinatura final requer VM isolada.

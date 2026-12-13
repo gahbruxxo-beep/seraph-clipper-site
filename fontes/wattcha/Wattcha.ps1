@@ -9,7 +9,7 @@
 # ============================================================
 param([switch]$Segundo, [switch]$AguardarFechar, [switch]$Medir)
 $ErrorActionPreference = 'SilentlyContinue'
-$VersaoApp = '1.0.4'
+$VersaoApp = '1.0.5'
 $UrlsBase = @('https://visusclipper.online/wattcha/', 'https://gahbruxxo-beep.github.io/seraph-clipper-site/wattcha/')
 # Chave PUBLICA que confere as atualizacoes. So quem tem a chave privada (guardada fora do site) consegue assinar.
 # O campo "assinatura" do versao.json e RSA-SHA256 (PKCS#1 v1.5) feito sobre os bytes do proprio Wattcha.ps1 novo, em base64.
@@ -44,6 +44,56 @@ if ($temOutra) {
     exit
 }
 
+
+# Install only a fully verified file, using a same-directory namespace swap.
+# Never fall back to truncating the active file if the filesystem cannot replace it.
+function Write-WattchaAtomicBytes {
+    param([string]$Path, [byte[]]$Bytes, [scriptblock]$Validate = { param($b) }, [switch]$KeepBackup,
+          [scriptblock]$ReplaceFile = { param($stage, $target, $backup) [IO.File]::Replace($stage, $target, $backup, $false) })
+    $target = [IO.Path]::GetFullPath($Path)
+    $parent = [IO.Path]::GetDirectoryName($target)
+    $stage = [IO.Path]::Combine($parent, '.wattcha-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $backup = if ($KeepBackup) { $target + '.bak' } else { $stage + '.old' }
+    foreach ($check in @($target, $backup)) {
+        if ($check -and (Test-Path -LiteralPath $check)) {
+            $old = Get-Item -LiteralPath $check -Force -ErrorAction Stop
+            if ($old.PSIsContainer -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'destino inseguro' }
+        }
+    }
+    try {
+        $f = [IO.FileStream]::new($stage, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $f.Write($Bytes, 0, $Bytes.Length); $f.Flush($true) } finally { $f.Dispose() }
+        $verify = [IO.File]::ReadAllBytes($stage)
+        & $Validate $verify | Out-Null
+        if ([IO.File]::Exists($target)) { & $ReplaceFile $stage $target $backup | Out-Null }
+        else { [IO.File]::Move($stage, $target) }
+    } finally {
+        if ([IO.File]::Exists($stage)) { try { [IO.File]::Delete($stage) } catch {} }
+        if (-not $KeepBackup -and [IO.File]::Exists($backup)) { try { [IO.File]::Delete($backup) } catch {} }
+    }
+}
+function Write-WattchaAtomicText($Path, [string]$Text, [switch]$PreserveBackup) {
+    $encoding = [Text.UTF8Encoding]::new($true)
+    [byte[]]$bytes = $encoding.GetPreamble() + $encoding.GetBytes($Text)
+    Write-WattchaAtomicBytes -Path $Path -Bytes $bytes -KeepBackup:(-not $PreserveBackup)
+}
+function AvisarFalhaDados($Message) {
+    if ($script:lDadosAviso) { $script:lDadosAviso.Text = $Message }
+    $script:avisoDados = $Message
+}
+
+
+function Get-WattchaQuitEventName([string]$File) {
+    $full = [IO.Path]::GetFullPath($File).ToUpperInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full))).Replace('-', '') }
+    finally { $sha.Dispose() }
+    return 'Local\Wattcha-Quit-' + $digest
+}
+
+$evQuit = $null
+try { $evQuit = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, (Get-WattchaQuitEventName $PSCommandPath)) } catch {}
+
 # ---- configuracao e historico guardados em %LOCALAPPDATA%\Wattcha ----
 $pastaDados = Join-Path $env:LOCALAPPDATA 'Wattcha'
 $pastaAntiga = Join-Path $env:LOCALAPPDATA 'MedidorEnergia'
@@ -51,20 +101,29 @@ if (-not (Test-Path $pastaDados) -and (Test-Path $pastaAntiga)) { try { Copy-Ite
 if (-not (Test-Path $pastaDados)) { New-Item -Path $pastaDados -ItemType Directory -Force | Out-Null }
 $arqCfg = Join-Path $pastaDados 'config.json'
 $arqHist = Join-Path $pastaDados 'historico.csv'
-$cfg = [pscustomobject]@{ Tarifa = $TarifaPadrao; Horas = $HorasPadrao; Monitor = '0'; Bandeja = $true; AutoAtualizar = $true; UltimaChecagem = '' }
-if (Test-Path $arqCfg) {
+$script:cfgInvalid = $false
+$cfg = [pscustomobject]@{ Tarifa = $TarifaPadrao; Horas = $HorasPadrao; Monitor = '0'; Bandeja = $true; AutoAtualizar = $true; UltimaChecagem = ''; Calibracao = '100' }
+
+foreach ($cfgPath in @($arqCfg, ($arqCfg + '.bak'))) {
+    if (-not (Test-Path -LiteralPath $cfgPath)) { continue }
     try {
-        $j = Get-Content -Path $arqCfg -Raw | ConvertFrom-Json
-        foreach ($k in @('Tarifa', 'Horas', 'Monitor', 'Bandeja', 'AutoAtualizar', 'UltimaChecagem')) { if ($j.$k -ne $null) { $cfg.$k = $j.$k } }
-    } catch {}
+        $j = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if (-not $j -or $j -is [array] -or $null -eq $j.PSObject.Properties['Tarifa']) { throw 'configuracao invalida' }
+        foreach ($k in @('Tarifa', 'Horas', 'Monitor', 'Bandeja', 'AutoAtualizar', 'UltimaChecagem', 'Calibracao')) { if ($j.$k -ne $null) { $cfg.$k = $j.$k } }
+        break
+    } catch { $script:cfgInvalid = $true; $script:avisoDados = 'Ajustes invalidos; tentando a copia anterior.' }
 }
+
+
 function SalvarCfg {
     try {
         $script:cfg.Tarifa = '' + $script:tTarifa.Text
         $script:cfg.Horas = '' + $script:tHoras.Text
         $script:cfg.Monitor = '' + $script:tMonitor.Text
-        $script:cfg | ConvertTo-Json | Set-Content -Path $script:arqCfg -Encoding UTF8
-    } catch {}
+        $script:cfg.Calibracao = '' + $script:tCalibracao.Text
+        Write-WattchaAtomicText $script:arqCfg ($script:cfg | ConvertTo-Json) -PreserveBackup:$script:cfgInvalid
+        $script:cfgInvalid = $false
+    } catch { AvisarFalhaDados 'Nao consegui salvar os ajustes; nenhum arquivo valido foi apagado.' }
 }
 
 # ---------------- Descobre o hardware ----------------
@@ -107,7 +166,7 @@ if ($gpuDedicada) {
 }
 $smi = $null
 foreach ($c in @('nvidia-smi.exe', "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe", "$env:SystemRoot\System32\nvidia-smi.exe")) {
-    $g = Get-Command $c -ErrorAction SilentlyContinue
+    $g = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue
     if ($g) { $smi = $g.Source; break }
 }
 
@@ -128,40 +187,64 @@ $baseW = 25.0; $eficiencia = 0.87
 if ($notebook) { $baseW = 8.0; $eficiencia = 0.88 }
 
 # ---------------- Uma medicao ----------------
-function Medir($monitorW) {
-    $carga = $null
-    $pi = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'"
-    if ($pi) { $carga = [double]$pi.PercentProcessorUtility }
-    if ($carga -eq $null -or $carga -le 0) {
-        $po = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'"
-        if ($po) { $carga = [double]$po.PercentProcessorTime }
-    }
-    if ($carga -eq $null) { $carga = 20 }
-    if ($carga -gt 100) { $carga = 100 }
-    $cpuW = $script:cpuOciosa + ($script:tdp - $script:cpuOciosa) * ($carga / 100.0)
 
-    $gpuW = $null; $fonte = 'estimado'
-    if ($script:smi) {
-        $txt = & $script:smi --query-gpu=power.draw --format=csv,noheader,nounits 2>$null
-        $v = 0.0
-        $linha = ('' + ($txt | Select-Object -First 1)).Trim() -replace ',', '.'
-        if ([double]::TryParse($linha, [Globalization.NumberStyles]::Float, $script:inv, [ref]$v)) { $gpuW = $v; $fonte = 'medido' }
+function Read-WattchaNvidia([string]$Executable) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable; $start.Arguments = '--query-gpu=power.draw --format=csv,noheader,nounits'
+    $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($start)
+    try {
+        $out = $p.StandardOutput.ReadToEndAsync()
+        if (-not $p.WaitForExit(900)) { $p.Kill(); return @() }
+        if ($p.ExitCode -eq 0 -and $out.Wait(300)) { return ($out.Result -split '\r?\n' | Where-Object { $_.Trim() }) }
+        return @()
+    } finally { $p.Dispose() }
+}
+function Get-WattchaGpuPower($Lines) {
+    $bad = 0; $sum = 0.0; $count = 0
+    foreach ($line in $Lines) {
+        $n = 0.0
+        if ([double]::TryParse(([string]$line).Trim().Replace(',', '.'), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and
+            $n -ge 0 -and -not [double]::IsInfinity($n) -and -not [double]::IsNaN($n)) { $sum += $n; $count++ }
+        else { $bad++ }
     }
-    if ($gpuW -eq $null) {
+    return [pscustomobject]@{ Watts = $sum; Valid = $count; Invalid = $bad }
+}
+function Medir($monitorW, $calibracao) {
+    $carga = $null; $fonteCpu = 'ociosidade estimada (sem contador)'
+    $pi = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -OperationTimeoutSec 2 -ErrorAction SilentlyContinue
+    if ($pi -and $null -ne $pi.PercentProcessorUtility) { $carga = [double]$pi.PercentProcessorUtility; $fonteCpu = 'utilizacao do Windows' }
+    if ($null -eq $carga) {
+        $po = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -OperationTimeoutSec 2 -ErrorAction SilentlyContinue
+        if ($po -and $null -ne $po.PercentProcessorTime) { $carga = [double]$po.PercentProcessorTime; $fonteCpu = 'utilizacao do Windows' }
+    }
+    $cpuCarga = if ($null -eq $carga) { 0 } else { [math]::Max(0, [math]::Min(100, $carga)) }
+    $cpuW = $script:cpuOcioso + ($script:tdp - $script:cpuOcioso) * ($cpuCarga / 100.0)
+    $gpuW = $null; $fonte = 'estimativa'
+    if ($script:smi) {
+        try {
+            $draw = Get-WattchaGpuPower @(Read-WattchaNvidia $script:smi)
+            if ($draw.Valid -gt 0) {
+                $gpuW = $draw.Watts; $fonte = "$($draw.Valid) GPU(s): sensor NVIDIA"
+                if ($draw.Invalid) { $fonte += " ($($draw.Invalid) sem sensor; parcial)" }
+            }
+        } catch {}
+    }
+    if ($null -eq $gpuW) {
         $uso = 0.0
-        $eng = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine
+        $eng = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -OperationTimeoutSec 2 -ErrorAction SilentlyContinue
         if ($eng) { foreach ($e in $eng) { if ($e.Name -match 'engtype_(3D|Compute|VideoDecode|VideoEncode)') { $uso += [double]$e.UtilizationPercentage } } }
-        if ($uso -gt 100) { $uso = 100 }
-        $gpuW = $script:gpuOciosa + ($script:gpuMax - $script:gpuOciosa) * ($uso / 100.0)
+        $gpuW = $script:gpuOciosa + ($script:gpuMax - $script:gpuOciosa) * ([math]::Min(100, $uso) / 100.0)
     }
     $interno = $cpuW + $gpuW + $script:ramW + $script:discosW + $script:baseW
-    return [pscustomobject]@{ Parede = ($interno / $script:eficiencia) + $monitorW; Carga = $carga; CpuW = $cpuW; GpuW = $gpuW; Fonte = $fonte }
+    $parede = (($interno / $script:eficiencia) + $monitorW) * $calibracao
+    return [pscustomobject]@{ Parede = $parede; Carga = $carga; CpuW = $cpuW; FonteCpu = $fonteCpu; GpuW = $gpuW; Fonte = $fonte; At = [DateTimeOffset]::Now }
 }
 
 function Numero($texto, $padrao) {
     $t = ('' + $texto) -replace 'R\$', '' -replace ',', '.'
     $v = 0.0
-    if ([double]::TryParse($t.Trim(), [Globalization.NumberStyles]::Float, $script:inv, [ref]$v) -and $v -ge 0) { return $v }
+    if ([double]::TryParse($t.Trim(), [Globalization.NumberStyles]::Float, $script:inv, [ref]$v) -and $v -ge 0 -and -not [double]::IsInfinity($v) -and -not [double]::IsNaN($v)) { return $v }
     return $padrao
 }
 function Reais($v) { return 'R$ ' + ('{0:N2}' -f $v) }
@@ -270,13 +353,15 @@ $p1.Controls.Add($pLive); $p1.Controls.Add($pHist)
 
 # ----- AO VIVO -----
 $script:pai = $pLive
-[void](Rotulo 'Preco do kWh (R$)' 20 4 160 20 9 $suave $false)
-[void](Rotulo 'Horas ligado por dia' 190 4 160 20 9 $suave $false)
-[void](Rotulo 'Monitor (watts)' 360 4 140 20 9 $suave $false)
-$tTarifa = Caixa $cfg.Tarifa 20 26 150
-$tHoras = Caixa $cfg.Horas 190 26 150
-$tMonitor = Caixa $cfg.Monitor 360 26 150
-$tTarifa.Add_Leave({ SalvarCfg }); $tHoras.Add_Leave({ SalvarCfg }); $tMonitor.Add_Leave({ SalvarCfg })
+[void](Rotulo 'Preco do kWh (R$)' 20 4 120 20 9 $suave $false)
+[void](Rotulo 'Horas/dia' 148 4 100 20 9 $suave $false)
+[void](Rotulo 'Monitor (W)' 276 4 100 20 9 $suave $false)
+$tTarifa = Caixa $cfg.Tarifa 20 26 110
+$tHoras = Caixa $cfg.Horas 148 26 110
+$tMonitor = Caixa $cfg.Monitor 276 26 103
+[void](Rotulo 'Ajuste tomada (%)' 402 4 124 20 9 $suave $false)
+$tCalibracao = Caixa $cfg.Calibracao 402 26 108
+$tTarifa.Add_Leave({ SalvarCfg }); $tHoras.Add_Leave({ SalvarCfg }); $tMonitor.Add_Leave({ SalvarCfg }); $tCalibracao.Add_Leave({ SalvarCfg })
 
 $btn = Botao 'INICIAR' 20 62 500 44 $amarelo $escuro 14
 
@@ -298,6 +383,8 @@ $lDia = Rotulo 'R$ --' 336 148 155 34 18 $claro $true
 $lKwhAc = Rotulo '0,000 kWh' 16 214 240 34 18 $claro $true
 $lCustoAc = Rotulo 'R$ 0,00' 260 214 230 34 18 $claro $true
 $lDetalhe = Rotulo 'Clique em INICIAR.' 16 260 468 44 9 $suave $false
+
+$lDadosAviso = Rotulo ('' + $script:avisoDados) 20 480 500 22 8.5 $amarelo $false
 
 $script:pai = $pLive
 [void](Rotulo ('Este PC -> Processador: ' + $cpuNome + '   |   Video: ' + $gpuNome) 20 434 500 30 8.5 $suave $false)
@@ -348,12 +435,17 @@ $bHist.Add_Click({ MostrarSub 'hist' })
 $p2 = $paginas[1]
 $script:pai = $p2
 
+
+function Invoke-WattchaPower([string[]]$Arguments) {
+    $output = & powercfg.exe @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ('powercfg falhou (' + $LASTEXITCODE + '): ' + ($Arguments -join ' ')) }
+    return ($output -join [Environment]::NewLine)
+}
 function PlanoAtivo {
-    $t = (& powercfg /getactivescheme) -join ' '
-    $g = ''; $nome = ''
-    if ($t -match '([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') { $g = $Matches[1] }
-    if ($t -match '\(([^)]+)\)') { $nome = $Matches[1] }
-    return [pscustomobject]@{ Guid = $g; Nome = $nome }
+    $t = Invoke-WattchaPower @('/getactivescheme')
+    $m = [regex]::Match($t, '(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}')
+    if (-not $m.Success) { throw 'Windows nao informou o plano ativo' }
+    [pscustomobject]@{ Guid = $m.Value; Nome = [regex]::Match($t, '\(([^)]+)\)').Groups[1].Value }
 }
 $pastaCfg = $pastaDados
 $arqAntes = Join-Path $pastaCfg 'antes.xml'
@@ -364,86 +456,121 @@ $RegItens = @(
     @{ P = 'HKCU:\System\GameConfigStore'; N = 'GameDVR_Enabled' },
     @{ P = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR'; N = 'AppCaptureEnabled' }
 )
-function DefReg($p, $n, $v) {
-    if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
-    New-ItemProperty -Path $p -Name $n -Value $v -PropertyType DWord -Force | Out-Null
+function LerRegWattcha($p, $n) {
+    $key = if (Test-Path -LiteralPath $p -ErrorAction Stop) { Get-Item -LiteralPath $p -ErrorAction Stop }
+    if (-not $key -or $key.GetValueNames() -notcontains $n) {
+        return [pscustomobject]@{ P = $p; N = $n; Existe = $false; V = $null; Kind = $null }
+    }
+    [pscustomobject]@{ P = $p; N = $n; Existe = $true; V = $key.GetValue($n, $null, 'DoNotExpandEnvironmentNames'); Kind = [string]$key.GetValueKind($n) }
+}
+function DefReg($p, $n, $v, $kind = 'DWord') {
+    if (-not (Test-Path -LiteralPath $p -ErrorAction Stop)) { New-Item -Path $p -Force -ErrorAction Stop | Out-Null }
+    New-ItemProperty -LiteralPath $p -Name $n -Value $v -PropertyType $kind -Force -ErrorAction Stop | Out-Null
+    $lido = LerRegWattcha $p $n
+    if (-not $lido.Existe -or $lido.Kind -ne $kind -or
+        (ConvertTo-Json -InputObject $lido.V -Compress) -cne (ConvertTo-Json -InputObject $v -Compress)) { throw ('Windows nao confirmou ' + $n) }
+}
+function SalvarEstadoEnergia($Estado) {
+    $xml = [Management.Automation.PSSerializer]::Serialize($Estado, 6)
+    Write-WattchaAtomicText $script:arqAntes $xml
 }
 function GuardarEstadoOriginal {
-    if (Test-Path $arqAntes) { return }   # guarda so a primeira vez: e o "como estava"
-    if (-not (Test-Path $pastaCfg)) { New-Item -Path $pastaCfg -ItemType Directory -Force | Out-Null }
-    $regs = @()
-    foreach ($r in $script:RegItens) {
-        $v = $null; $existe = $false
-        $pp = Get-ItemProperty -Path $r.P -Name $r.N -ErrorAction SilentlyContinue
-        if ($pp -ne $null -and ($pp.PSObject.Properties.Name -contains $r.N)) { $v = $pp.($r.N); $existe = $true }
-        $regs += [pscustomobject]@{ P = $r.P; N = $r.N; V = $v; Existe = $existe }
-    }
-    $pl = PlanoAtivo
-    [pscustomobject]@{ Plano = $pl.Guid; Regs = $regs } | Export-Clixml -Path $arqAntes
+    if (Test-Path -LiteralPath $script:arqAntes) { return (Import-Clixml -LiteralPath $script:arqAntes -ErrorAction Stop) }
+    $regs = @(foreach ($r in $script:RegItens) { LerRegWattcha $r.P $r.N })
+    $estado = [pscustomobject]@{ Schema = 2; Plano = (PlanoAtivo).Guid; Regs = $regs }
+    SalvarEstadoEnergia $estado
+    return $estado
 }
-function AtivarPlano($apelido, $guidBase) {
-    & powercfg /setactive $apelido 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        $saida = (& powercfg -duplicatescheme $guidBase 2>$null) -join ' '
-        if ($saida -match '([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') { & powercfg /setactive $Matches[1] 2>$null }
-    }
+function Set-WattchaPlanVerified($guid, [scriptblock]$Power, [scriptblock]$ReadPlan) {
+    $id = [guid]::Empty
+    if (-not [guid]::TryParse($guid, [ref]$id) -or $id -eq [guid]::Empty) { throw 'plano original invalido' }
+    & $Power @('/setactive', [string]$id) | Out-Null
+    if ((& $ReadPlan).Guid -ne [string]$id) { throw 'Windows nao confirmou o plano solicitado' }
 }
-function AtivarMaximo {
-    $lista = (& powercfg /list) -join "`n"
-    $achou = $null
-    foreach ($linha in ($lista -split "`n")) {
-        if ($linha -match 'Ultimate|Desempenho M') { if ($linha -match '([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') { $achou = $Matches[1]; break } }
+$script:chamarPower = { param([string[]]$a) Invoke-WattchaPower $a }
+$script:lerPlano = { PlanoAtivo }
+function Restore-WattchaEnergy($Estado, $Allowed, [scriptblock]$Power, [scriptblock]$ReadPlan,
+                              [scriptblock]$ReadRegistry, [scriptblock]$WriteRegistry, [scriptblock]$RemoveRegistry) {
+    if (-not $Estado -or @($Estado.Regs).Count -ne @($Allowed).Count) { throw 'backup incompleto' }
+    foreach ($r in $Allowed) {
+        $saved = @($Estado.Regs | Where-Object { $_.P -eq $r.P -and $_.N -eq $r.N })
+        if ($saved.Count -ne 1 -or $saved[0].Existe -isnot [bool]) { throw 'backup de ajustes invalido' }
     }
-    if (-not $achou) {
-        $saida = (& powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null) -join ' '
-        if ($saida -match '([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') { $achou = $Matches[1] }
+    Set-WattchaPlanVerified $Estado.Plano $Power $ReadPlan
+    foreach ($r in $Estado.Regs) {
+        if ($r.Existe) {
+            $kind = if ($Estado.Schema -eq 2) { [string]$r.Kind } else { 'DWord' }
+            if ($kind -notin @('DWord','QWord','String','ExpandString','MultiString','Binary')) { throw 'tipo de valor inesperado' }
+            & $WriteRegistry $r.P $r.N $r.V $kind | Out-Null
+        } elseif ((& $ReadRegistry $r.P $r.N).Existe) { & $RemoveRegistry $r.P $r.N | Out-Null }
+        $atual = & $ReadRegistry $r.P $r.N
+        if ([bool]$atual.Existe -ne [bool]$r.Existe -or ($r.Existe -and
+            ($atual.Kind -ne $kind -or (ConvertTo-Json -InputObject $atual.V -Compress) -cne (ConvertTo-Json -InputObject $r.V -Compress)))) {
+            throw ('A restauracao nao foi confirmada para ' + $r.N)
+        }
     }
-    if ($achou) { & powercfg /setactive $achou 2>$null; return $true }
-    AtivarPlano 'SCHEME_MIN' '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
-    return $false
 }
 function AtualizarModoAtual {
-    $pl = PlanoAtivo
-    $script:lModoAtual.Text = 'Plano de energia agora: ' + $pl.Nome
+    try { $script:lModoAtual.Text = 'Plano de energia agora: ' + (PlanoAtivo).Nome }
+    catch { $script:lModoAtual.Text = 'Nao consegui verificar o plano de energia atual.' }
 }
 function AplicarModo($modo) {
-    GuardarEstadoOriginal
+    $estado = $null
     $extra = ''
-    if ($modo -eq 'equilibrado') {
-        AtivarPlano 'SCHEME_BALANCED' '381b4222-f694-41f0-9685-ff5bb260df2e'
-        DefReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 1
-        $nomeModo = 'EQUILIBRADO'
+    try {
+        $estado = GuardarEstadoOriginal
+        if ($estado.Schema -ne 2) { throw 'Restaure primeiro o estado anterior de uma versao antiga.' }
+        if ($modo -eq 'equilibrado') {
+            Set-WattchaPlanVerified '381b4222-f694-41f0-9685-ff5bb260df2e' $script:chamarPower $script:lerPlano
+            DefReg $script:RegItens[0].P $script:RegItens[0].N 1
+            $nomeModo = 'EQUILIBRADO'
+        } elseif ($modo -eq 'alto') {
+            Set-WattchaPlanVerified '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' $script:chamarPower $script:lerPlano
+            $nomeModo = 'ALTO DESEMPENHO'
+        } else {
+            try { Set-WattchaPlanVerified 'e9a42b02-d5df-448d-aa00-03f14749eb61' $script:chamarPower $script:lerPlano }
+            catch {
+                Set-WattchaPlanVerified '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' $script:chamarPower $script:lerPlano
+                $extra = ' (usando Alto desempenho; Maximo indisponivel)'
+            }
+            $values = @(0,1,1,0,0)
+            for ($i=0; $i -lt $values.Count; $i++) { DefReg $script:RegItens[$i].P $script:RegItens[$i].N $values[$i] }
+            $nomeModo = 'GAMING'
+        }
+        # Do not change per-plan disk timeouts: they belong to the user.
+        AtualizarModoAtual
+        $script:lResultadoPerf.ForeColor = $script:verde
+        $script:lResultadoPerf.Text = 'Modo ' + $nomeModo + ' confirmado.' + $extra
+    } catch {
+        $script:lResultadoPerf.ForeColor = $script:amarelo
+        $reason = $_.Exception.Message
+        $note = 'Use Restaurar se houve mudanca parcial.'
+        if ($estado -and $estado.Schema -eq 2) {
+            try {
+                Restore-WattchaEnergy $estado $script:RegItens $script:chamarPower $script:lerPlano { param($p,$n) LerRegWattcha $p $n } { param($p,$n,$v,$k) DefReg $p $n $v $k } { param($p,$n) Remove-ItemProperty -LiteralPath $p -Name $n -ErrorAction Stop }
+                Remove-Item -LiteralPath $script:arqAntes -Force -ErrorAction Stop
+                $note = 'Estado original confirmado.'
+            } catch { $note = 'Nao confirmei o retorno; backup preservado.' }
+        }
+        AtualizarModoAtual
+        $script:lResultadoPerf.Text = 'Modo nao confirmado: ' + $reason + '. ' + $note
     }
-    elseif ($modo -eq 'alto') {
-        AtivarPlano 'SCHEME_MIN' '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
-        & powercfg /change disk-timeout-ac 0 2>$null
-        $nomeModo = 'ALTO DESEMPENHO'
-    }
-    else {
-        $ok = AtivarMaximo
-        if (-not $ok) { $extra = ' (Desempenho Maximo indisponivel: usei Alto desempenho)' }
-        & powercfg /change disk-timeout-ac 0 2>$null
-        DefReg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1
-        DefReg 'HKCU:\Software\Microsoft\GameBar' 'AllowAutoGameMode' 1
-        DefReg 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0
-        DefReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
-        DefReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 0
-        $nomeModo = 'GAMING'
-    }
-    AtualizarModoAtual
-    $script:lResultadoPerf.Text = 'Pronto! Modo ' + $nomeModo + ' aplicado.' + $extra
 }
 function RestaurarModo {
-    if (-not (Test-Path $arqAntes)) { $script:lResultadoPerf.Text = 'Nada para restaurar: voce ainda nao aplicou nenhum modo.'; return }
-    $a = Import-Clixml -Path $arqAntes
-    if ($a.Plano) { & powercfg /setactive $a.Plano 2>$null }
-    foreach ($r in $a.Regs) {
-        if ($r.Existe) { DefReg $r.P $r.N ([int]$r.V) }
-        else { Remove-ItemProperty -Path $r.P -Name $r.N -ErrorAction SilentlyContinue }
+    if (-not (Test-Path -LiteralPath $script:arqAntes)) { $script:lResultadoPerf.Text = 'Nada para restaurar.'; return }
+    try {
+        $a = Import-Clixml -LiteralPath $script:arqAntes -ErrorAction Stop
+        Restore-WattchaEnergy $a $script:RegItens $script:chamarPower $script:lerPlano { param($p,$n) LerRegWattcha $p $n } { param($p,$n,$v,$k) DefReg $p $n $v $k } { param($p,$n) Remove-ItemProperty -LiteralPath $p -Name $n -ErrorAction Stop }
+        Remove-Item -LiteralPath $script:arqAntes -Force -ErrorAction Stop
+        AtualizarModoAtual
+        $script:lResultadoPerf.ForeColor = $script:verde
+        $script:lResultadoPerf.Text = if ($a.Schema -eq 2) { 'Plano e ajustes originais confirmados.' } else {
+            'Plano e ajustes restaurados. O backup antigo nao guardava o tempo de desligamento do disco.'
+        }
+    } catch {
+        $script:lResultadoPerf.ForeColor = $script:amarelo
+        $script:lResultadoPerf.Text = 'Restauracao nao confirmada; backup preservado. ' + $_.Exception.Message
     }
-    Remove-Item -Path $arqAntes -Force -ErrorAction SilentlyContinue
-    AtualizarModoAtual
-    $script:lResultadoPerf.Text = 'Pronto! O PC voltou para o jeito que estava antes.'
 }
 
 [void](Rotulo 'Escolha o modo. Um clique e o PC fica pronto.' 20 4 500 22 10.5 $claro $true)
@@ -464,7 +591,7 @@ function Cartao($y, $titulo, $corTitulo, $energia, $desc, $muda, $modo) {
     $script:pai = $script:p2
 }
 Cartao 52 'Equilibrado' $verde 'Gasta pouca energia' 'Dia a dia: acelera quando precisa e economiza quando esta parado.' ("O que muda:`r`n- Plano de energia: Equilibrado`r`n- Transparencias do Windows ligadas") 'equilibrado'
-Cartao 176 'Alto desempenho' $amarelo 'Gasta mais energia' 'Trabalho pesado: abrir e editar rapido, o processador fica sempre pronto.' ("O que muda:`r`n- Plano de energia: Alto desempenho`r`n- O disco nunca fica em repouso") 'alto'
+Cartao 176 'Alto desempenho' $amarelo 'Gasta mais energia' 'Trabalho pesado: abrir e editar rapido, o processador fica sempre pronto.' ("O que muda:`r`n- Plano de energia: Alto desempenho`r`n- Mantem os ajustes de disco do plano") 'alto'
 Cartao 300 'Gaming' $rosa 'Gasta o maximo de energia' 'Para jogar (ex.: AION2): tira peso do Windows e libera o PC para o jogo.' ("O que muda:`r`n- Plano Desempenho Maximo + Modo Jogo ligado`r`n- Gravacao de tela do Xbox/Game Bar desligada`r`n- Transparencias do Windows desligadas") 'gaming'
 
 $bRestaurar = Botao 'VOLTAR COMO ESTAVA ANTES' 20 424 500 38 $painel $claro 10
@@ -480,7 +607,7 @@ $script:pai = $p3
 
 # Moderada = 1 (so o essencial) | Agressiva = tudo
 $limpeza = @(
-    @{ Nome = 'Temporarios do seu usuario'; Desc = 'Sobras de programas que ja fecharam. Seguro.'; Pastas = @("$env:TEMP"); Admin = $false; Tipo = 'pastas'; Moderada = $true },
+    @{ Nome = 'Temporarios do seu usuario'; Desc = 'Sobras de programas que ja fecharam. Seguro.'; Pastas = @("$env:LOCALAPPDATA\Temp"); Admin = $false; Tipo = 'pastas'; Moderada = $true },
     @{ Nome = 'Temporarios do Windows'; Desc = 'Sobras do sistema. Seguro. (precisa de administrador)'; Pastas = @("$env:SystemRoot\Temp"); Admin = $true; Tipo = 'pastas'; Moderada = $true },
     @{ Nome = 'Cache dos navegadores'; Desc = 'Chrome, Edge, Brave e Firefox. NAO apaga senhas, logins nem historico. Feche-os antes.'; Admin = $false; Tipo = 'pastas'; Moderada = $true;
        Pastas = @("$env:LOCALAPPDATA\Google\Chrome\User Data\*\Cache", "$env:LOCALAPPDATA\Google\Chrome\User Data\*\Code Cache", "$env:LOCALAPPDATA\Google\Chrome\User Data\*\GPUCache",
@@ -503,32 +630,95 @@ function TamTxt($b) {
     if ($b -gt 0) { return ('{0:N0} KB' -f ($b / 1KB)) }
     return '0'
 }
-function PastasReais($padroes) {
-    $r = @()
-    foreach ($p in $padroes) { $g = Get-Item -Path $p -Force -ErrorAction SilentlyContinue; if ($g) { $r += $g } }
-    return $r
-}
-function TamanhoItem($it) {
-    if ($it.Tipo -eq 'lixeira') {
-        $t = 0.0
-        try { $sh = New-Object -ComObject Shell.Application; foreach ($x in $sh.NameSpace(10).Items()) { $t += [double]$x.Size } } catch {}
-        return $t
+
+# Planning and deletion are separate. Only files from the reviewed plan can be removed.
+function Test-WattchaCleanPath($Path) {
+    if ($Path -notmatch '^[A-Za-z]:\\') { return $false }
+    $p = [IO.Path]::GetFullPath($Path)
+    while ($p) {
+        $it = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+        if ($it.PSProvider.Name -ne 'FileSystem' -or ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $p = [IO.Path]::GetDirectoryName($p)
     }
-    if ($it.Tipo -eq 'dns') { return 0 }
-    $t = 0.0
-    foreach ($d in (PastasReais $it.Pastas)) {
-        $m = Get-ChildItem -LiteralPath $d.FullName -Force -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
-        if ($m.Sum) { $t += [double]$m.Sum }
-    }
-    return $t
+    return $true
 }
-function LimparItem($it) {
-    if ($it.Tipo -eq 'dns') { & ipconfig /flushdns | Out-Null; return }
-    if ($it.Tipo -eq 'lixeira') { Clear-RecycleBin -Force -ErrorAction SilentlyContinue; return }
-    foreach ($d in (PastasReais $it.Pastas)) {
-        Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+function New-WattchaCleanPlan($Patterns, [datetime]$Cutoff, [int]$Limit = 5000) {
+    $seen = @{}; $rows = New-Object 'Collections.Generic.List[object]'
+    $ignored = 0; $limited = $false
+    foreach ($pattern in $Patterns) {
+        $roots = if ($pattern -match '\*') { @(Get-Item -Path $pattern -Force -ErrorAction SilentlyContinue) } else { @(Get-Item -LiteralPath $pattern -Force -ErrorAction SilentlyContinue) }
+        foreach ($root in $roots) {
+            try { if (-not $root.PSIsContainer -or -not (Test-WattchaCleanPath $root.FullName)) { $ignored++; continue } }
+            catch { $ignored++; continue }
+            $pending = New-Object 'Collections.Generic.Stack[string]'
+            $pending.Push($root.FullName)
+            while ($pending.Count -gt 0 -and -not $limited) {
+                $dir = $pending.Pop()
+                try {
+                    if (-not (Test-WattchaCleanPath $dir)) { $ignored++; continue }
+                    $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)
+                } catch { $ignored++; continue }
+                foreach ($file in $children) {
+                    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { $ignored++; continue }
+                    if ($file.PSIsContainer) { $pending.Push($file.FullName); continue }
+                    if ($seen.ContainsKey($file.FullName)) { continue }
+                    $seen[$file.FullName] = $true
+                    if ($file.LastWriteTimeUtc -gt $Cutoff -or ($file.Attributes -band [IO.FileAttributes]::ReadOnly)) { $ignored++; continue }
+                    if ($rows.Count -ge $Limit) { $limited = $true; break }
+                    $rows.Add([pscustomobject]@{
+                        Root = $root.FullName; Path = $file.FullName; Bytes = [long]$file.Length
+                        Modified = $file.LastWriteTimeUtc.Ticks; Created = $file.CreationTimeUtc.Ticks
+                    })
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Rows = @($rows.ToArray()); Ignored = $ignored; Limited = $limited }
+}
+function Invoke-WattchaCleanPlan($Rows, [datetime]$Cutoff, [scriptblock]$RemoveFile = { param($p) Remove-Item -LiteralPath $p -ErrorAction Stop }) {
+    $fails = New-Object 'Collections.Generic.List[string]'
+    $removed = 0; $bytes = [long]0
+    foreach ($row in $Rows) {
+        try {
+            $root = [IO.Path]::GetFullPath($row.Root).TrimEnd('\') + '\'
+            $path = [IO.Path]::GetFullPath($row.Path)
+            if (-not $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-WattchaCleanPath $path)) { throw 'caminho mudou ou e um link' }
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReadOnly) -or $item.LastWriteTimeUtc -gt $Cutoff -or
+                $item.LastWriteTimeUtc.Ticks -ne $row.Modified -or $item.CreationTimeUtc.Ticks -ne $row.Created -or $item.Length -ne $row.Bytes) {
+                throw 'arquivo alterado depois da analise'
+            }
+            # No recursive deletion. If another program is using it, leave it alone.
+            $handle = [IO.File]::Open($path, 'Open', 'Read', 'None')
+            try { if ($handle.Length -ne $row.Bytes) { throw 'arquivo alterado' } }
+            finally { $handle.Dispose() }
+            if (-not (Test-WattchaCleanPath $path)) { throw 'caminho alterado' }
+            & $RemoveFile $path | Out-Null
+            if (Test-Path -LiteralPath $path) { throw 'arquivo nao removido' }
+            $removed++; $bytes += $row.Bytes
+        } catch { $fails.Add($row.Path + ': ' + $_.Exception.Message) }
+    }
+    return [pscustomobject]@{ Removed = $removed; Bytes = $bytes; Failures = $fails.ToArray() }
+}
+function SelecionarItensLimpeza {
+    for ($i = 0; $i -lt $script:limpeza.Count; $i++) {
+        $it = $script:limpeza[$i]
+        if ($script:checks[$i].Checked -and ($script:souAdmin -or -not $it.Admin)) { $it }
     }
 }
+function MostrarRevisaoLimpeza($Titulo, $Texto, [switch]$SomenteLer) {
+    $janela = New-Object Windows.Forms.Form
+    $janela.Text = $Titulo; $janela.Width = 750; $janela.Height = 525; $janela.StartPosition = 'CenterParent'
+    $txt = New-Object Windows.Forms.TextBox
+    $txt.Multiline = $true; $txt.ReadOnly = $true; $txt.ScrollBars = 'Both'; $txt.WordWrap = $false
+    $txt.Dock = 'Fill'; $txt.Text = $Texto
+    $botao = New-Object Windows.Forms.Button
+    $botao.Dock = 'Bottom'; $botao.Height = 40
+    $botao.Text = if ($SomenteLer) { 'Fechar' } else { 'Confirmar os itens acima' }
+    $botao.DialogResult = 'OK'; $janela.Controls.Add($txt); $janela.Controls.Add($botao)
+    try { return ($janela.ShowDialog($script:f) -eq 'OK') } finally { $janela.Dispose() }
+}
+
 function LivreC {
     $d = Get-PSDrive -Name C -ErrorAction SilentlyContinue
     if ($d) { return [double]$d.Free }
@@ -562,56 +752,60 @@ $lResLimpa = Rotulo '' 20 ($y + 70) 500 22 10 $verde $true
 function SelecionarLimpeza($modo) {
     for ($i = 0; $i -lt $script:limpeza.Count; $i++) {
         $it = $script:limpeza[$i]
-        if ($it.Tipo -eq 'lixeira') { $script:checks[$i].Checked = $false; continue }
+        if ($it.Tipo -in @('lixeira','dns')) { $script:checks[$i].Checked = $false; continue }
         $script:checks[$i].Checked = ($modo -eq 'agressiva') -or $it.Moderada
     }
     if ($modo -eq 'agressiva') {
         $script:bModA.BackColor = $script:amarelo; $script:bModA.ForeColor = $script:escuro
         $script:bModM.BackColor = $script:painel; $script:bModM.ForeColor = $script:claro
-        $script:lLegModo.Text = 'AGRESSIVA: limpa TUDO da lista, inclusive caches que o Windows e os jogos refazem sozinhos (o primeiro uso depois pode ser um pouco mais lento).'
+        $script:lLegModo.Text = 'AGRESSIVA: inclui arquivos com mais de 7 dias dos caches que o Windows e os jogos refazem sozinhos (o primeiro uso depois pode ser um pouco mais lento).'
     } else {
         $script:bModM.BackColor = $script:amarelo; $script:bModM.ForeColor = $script:escuro
         $script:bModA.BackColor = $script:painel; $script:bModA.ForeColor = $script:claro
-        $script:lLegModo.Text = 'MODERADA: limpa so o essencial e nao mexe nos caches de jogos, de entrega do Windows nem no DNS. Nada que o PC use no dia a dia e afetado.'
+        $script:lLegModo.Text = 'MODERADA: so sugere arquivos com mais de 7 dias. Revise os caminhos antes de confirmar.'
     }
 }
 $bModM.Add_Click({ SelecionarLimpeza 'moderada' })
 $bModA.Add_Click({ SelecionarLimpeza 'agressiva' })
 SelecionarLimpeza 'moderada'
 
+
 function Analisar {
-    $total = 0.0
-    for ($i = 0; $i -lt $script:limpeza.Count; $i++) {
-        $it = $script:limpeza[$i]
-        $script:lTams[$i].Text = '...'
-        [Windows.Forms.Application]::DoEvents()
-        if ($it.Tipo -eq 'dns') { $script:lTams[$i].Text = 'rapido'; continue }
-        if ($it.Admin -and -not $script:souAdmin) { $script:lTams[$i].Text = 'precisa admin'; $script:lTams[$i].ForeColor = $script:amarelo; continue }
-        $b = TamanhoItem $it
-        $script:lTams[$i].ForeColor = $script:verde
-        $script:lTams[$i].Text = TamTxt $b
-        if ($script:checks[$i].Checked) { $total += $b }
-    }
-    $script:lDisco.Text = ('Da para liberar cerca de ' + (TamTxt $total) + '   |   Livre no C: ' + (TamTxt (LivreC)))
+    $corte = [datetime]::UtcNow.AddDays(-7)
+    $itens = @(SelecionarItensLimpeza)
+    $plan = New-WattchaCleanPlan @($itens | Where-Object Tipo -eq 'pastas' | ForEach-Object { $_.Pastas }) $corte
+    $bytes = ($plan.Rows | Measure-Object Bytes -Sum).Sum
+    $extra = if ($plan.Limited) { ' (primeiros 5000)' } else { '' }
+    $script:lDisco.Text = "$($plan.Rows.Count) candidato(s)$extra | $(TamTxt $bytes) | $($plan.Ignored) ignorado(s)"
+    [pscustomobject]@{ Plan = $plan; Cutoff = $corte; Extras = @($itens | Where-Object Tipo -ne 'pastas') }
 }
-$bAnalisar.Add_Click({ $bAnalisar.Enabled = $false; Analisar; $bAnalisar.Enabled = $true })
+$bAnalisar.Add_Click({ $bAnalisar.Enabled = $false; try { [void](Analisar) } finally { $bAnalisar.Enabled = $true } })
 $bLimpar.Add_Click({
     $bLimpar.Enabled = $false; $bAnalisar.Enabled = $false
-    $antes = LivreC
-    for ($i = 0; $i -lt $limpeza.Count; $i++) {
-        if (-not $checks[$i].Checked) { continue }
-        $it = $limpeza[$i]
-        if ($it.Admin -and -not $souAdmin) { continue }
-        $lResLimpa.Text = 'Limpando: ' + $it.Nome + '...'
-        [Windows.Forms.Application]::DoEvents()
-        LimparItem $it
-    }
-    $depois = LivreC
-    $lib = $depois - $antes; if ($lib -lt 0) { $lib = 0 }
-    $lResLimpa.Text = 'Pronto! Liberado: ' + (TamTxt $lib) + '.  Livre no C: ' + (TamTxt $depois)
-    $lDisco.Text = ''
-    for ($i = 0; $i -lt $lTams.Count; $i++) { $lTams[$i].Text = '' }
-    $bLimpar.Enabled = $true; $bAnalisar.Enabled = $true
+    try {
+        $r = Analisar
+        $lista = @("Apenas arquivos do plano, com mais de 7 dias. Arquivos recentes, abertos durante a execucao ou em links sao ignorados.")
+        $lista += @($r.Extras | ForEach-Object { 'ACAO ESPECIAL: ' + $_.Nome })
+        $lista += @($r.Plan.Rows | ForEach-Object { ('{0,10}  {1}' -f (TamTxt $_.Bytes), $_.Path) })
+        if (-not $r.Plan.Rows.Count -and -not $r.Extras.Count) { $lResLimpa.Text = 'Nao ha itens elegiveis.'; return }
+        if (-not (MostrarRevisaoLimpeza 'Revisar limpeza antes de apagar' ($lista -join [Environment]::NewLine))) { return }
+        $result = Invoke-WattchaCleanPlan $r.Plan.Rows $r.Cutoff
+        $avisos = @($result.Failures)
+        foreach ($it in $r.Extras) {
+            try {
+                if ($it.Tipo -eq 'dns') { & ipconfig /flushdns | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'falha ao limpar DNS' } }
+                if ($it.Tipo -eq 'lixeira') {
+                    if ([Windows.Forms.MessageBox]::Show('Apagar permanentemente os itens da Lixeira?', 'Lixeira', 'YesNo', 'Warning') -eq 'Yes') {
+                        Clear-RecycleBin -Force -ErrorAction Stop
+                    }
+                }
+            } catch { $avisos += ($it.Nome + ': ' + $_.Exception.Message) }
+        }
+        $lResLimpa.ForeColor = if ($avisos.Count) { $amarelo } else { $verde }
+        $lResLimpa.Text = "$($result.Removed) removido(s): $(TamTxt $result.Bytes) | $($avisos.Count) falha(s)"
+        if ($avisos.Count) { [void](MostrarRevisaoLimpeza 'Itens preservados / falhas' ($avisos -join [Environment]::NewLine) -SomenteLer) }
+    } catch { $lResLimpa.ForeColor = $amarelo; $lResLimpa.Text = 'Limpeza interrompida; os itens restantes foram preservados.' }
+    finally { $bLimpar.Enabled = $true; $bAnalisar.Enabled = $true }
 })
 
 # =====================================================================
@@ -632,7 +826,7 @@ function TextoHorarios {
         $hh = ''
         $sb = $null; if ($t.Triggers -and $t.Triggers.Count -gt 0) { $sb = $t.Triggers[0].StartBoundary }
         if ($sb) { try { $hh = ([datetime]$sb).ToString('HH:mm') } catch {} }
-        $quem = 'hibernar'; if ($t.TaskName -like '*Acordar*') { $quem = 'religar sozinho' }
+        $quem = 'hibernar'; if ($t.TaskName -like '*Acordar*') { $quem = 'solicitar despertar' }
         $txt += ('  ' + $quem + ' todo dia as ' + $hh + "`r`n")
     }
     if ($txt -eq '') { return 'Horarios agendados por este programa: nenhum.' }
@@ -649,14 +843,47 @@ function ExigeAdmin {
     $script:lHibRes.Text = 'Precisa do administrador: use o botao amarelo no topo da janela.'
     return $false
 }
+
+function BuscarTarefaWattcha($Nome) {
+    $matched = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -eq $Nome)
+    if ($matched.Count -gt 1) { throw 'tarefas duplicadas' }
+    return $matched | Select-Object -First 1
+}
+function RemoverTarefaWattcha($Nome) {
+    if (BuscarTarefaWattcha $Nome) { Unregister-ScheduledTask -TaskName $Nome -TaskPath '\' -Confirm:$false -ErrorAction Stop }
+    if (BuscarTarefaWattcha $Nome) { throw ('A tarefa continua registrada: ' + $Nome) }
+}
 function RemoverTarefas {
-    # apaga so as tarefas da hibernacao; a 'Wattcha-Iniciar' (abrir com o Windows) fica
-    foreach ($nome in $script:TarefasHib) {
-        if (Get-ScheduledTask -TaskName $nome -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $nome -Confirm:$false -ErrorAction SilentlyContinue
+    foreach ($nome in $script:TarefasHib) { RemoverTarefaWattcha $nome }
+}
+function Update-WattchaSchedulePair($Names, [scriptblock]$Snapshot, [scriptblock]$Write, [scriptblock]$Verify,
+                                    [scriptblock]$Restore, [scriptblock]$Remove) {
+    if (@($Names).Count -ne 2 -or $Names[0] -eq $Names[1]) { throw 'agenda incompleta' }
+    $previous = @{}
+    foreach ($name in $Names) { $previous[$name] = & $Snapshot $name }
+    $changed = @()
+    try {
+        foreach ($name in $Names) {
+            $changed += $name
+            & $Write $name | Out-Null
         }
+        foreach ($name in $Names) { if (-not (& $Verify $name)) { throw ('tarefa nao confirmada: ' + $name) } }
+    } catch {
+        $reason = $_.Exception.Message
+        $rollback = @()
+        foreach ($name in $changed) {
+            try {
+                if ($null -ne $previous[$name]) { & $Restore $name $previous[$name] | Out-Null }
+                else { & $Remove $name | Out-Null }
+                $state = & $Snapshot $name
+                if ($state -cne $previous[$name]) { throw 'tarefa anterior nao foi confirmada' }
+            } catch { $rollback += ($name + ': ' + $_.Exception.Message) }
+        }
+        if ($rollback.Count) { throw ('Falha na agenda e recuperacao incompleta: ' + ($rollback -join '; ') + ' | ' + $reason) }
+        throw ('Agenda anterior preservada: ' + $reason)
     }
 }
+
 function HoraValida($t) {
     $t = ('' + $t).Trim()
     if ($t -match '^([01]?\d|2[0-3])[:h]([0-5]\d)$') {
@@ -673,7 +900,7 @@ $lHibStatus = Rotulo 'Hibernacao agora: ...' 20 24 500 22 11 $verde $true
 
 $bHibSim = Botao 'SIM, QUERO USAR' 20 96 245 40 $amarelo $escuro 10.5
 $bHibNao = Botao 'NAO QUERO USAR' 275 96 245 40 $painel $claro 10.5
-[void](Rotulo 'Liga a hibernacao agora. Depois voce pode marcar um horario para hibernar e religar sozinho. Se nao marcar nenhum horario, so a hibernacao fica ligada e mais nada muda.' 20 140 245 74 8.5 $suave $false)
+[void](Rotulo 'Liga a hibernacao agora. Depois voce pode marcar um horario para hibernar e solicitar despertar. Se nao marcar nenhum horario, so a hibernacao fica ligada e mais nada muda.' 20 140 245 74 8.5 $suave $false)
 [void](Rotulo 'Desliga a hibernacao e apaga o arquivo "hiberfil.sys" (libera varios GB de disco). Tambem desliga a Inicializacao Rapida e remove horarios criados por este programa.' 275 140 245 74 8.5 $suave $false)
 
 $lHibRes = Rotulo '' 20 218 500 34 10 $verde $true
@@ -688,10 +915,10 @@ $chkHor.Location = New-Object Drawing.Point(14, 10); $chkHor.Size = New-Object D
 $chkHor.Font = New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold); $chkHor.ForeColor = $claro; $chkHor.BackColor = [Drawing.Color]::Transparent
 $pHor.Controls.Add($chkHor)
 [void](Rotulo 'Hibernar as (HH:MM)' 14 42 150 18 8.5 $suave $true)
-[void](Rotulo 'Religar sozinho as (HH:MM)' 190 42 200 18 8.5 $suave $true)
+[void](Rotulo 'Solicitar despertar (HH:MM)' 190 42 200 18 8.5 $suave $true)
 $tHib = Caixa '23:00' 14 62 120
 $tAco = Caixa '07:00' 190 62 120
-[void](Rotulo 'Se deixar a caixa de cima DESMARCADA, nada e agendado: a hibernacao so fica disponivel. Marcando, o PC hiberna e acorda todos os dias nesses horarios (precisa estar na tomada; vale para PC de mesa e depende da BIOS permitir).' 14 98 472 44 8.5 $suave $false)
+[void](Rotulo 'Se deixar a caixa de cima DESMARCADA, nada e agendado: a hibernacao so fica disponivel. Despertar depende da tomada, dos temporizadores do Windows e do suporte do PC. O Wattcha nao confirma um despertar real.' 14 98 472 44 8.5 $suave $false)
 $bSalvaHor = Botao 'SALVAR' 14 148 230 38 $amarelo $escuro 10.5
 $bTiraHor = Botao 'REMOVER HORARIOS' 254 148 232 38 $painel $claro 10
 $script:pai = $p4
@@ -712,7 +939,7 @@ $bHibSim.Add_Click({
 })
 $bHibNao.Add_Click({
     if (-not (ExigeAdmin)) { return }
-    RemoverTarefas
+    try { RemoverTarefas } catch { $lHibRes.Text = 'Nao confirmei a remocao dos horarios: ' + $_.Exception.Message; AtualizarHib; return }
     $saida = (& powercfg /h off 2>&1) -join ' '
     AtualizarHib
     $pHor.Visible = $false
@@ -724,45 +951,62 @@ $bHibNao.Add_Click({
         $lHibRes.Text = 'Nao consegui desligar: ' + $saida
     }
 })
+
 $bSalvaHor.Add_Click({
     if (-not (ExigeAdmin)) { return }
-    if (-not (HibLigada)) { & powercfg /h on 2>&1 | Out-Null }
-    if (-not $chkHor.Checked) {
-        $lHibRes.ForeColor = $verde
-        $lHibRes.Text = 'Nenhum horario marcado: so a hibernacao ficou ligada. Nada mais mudou.'
-        AtualizarHib
-        return
-    }
+    if (-not $chkHor.Checked) { $lHibRes.Text = 'Nenhum horario marcado. Nada mudou.'; return }
+    if (-not (HibLigada)) { $lHibRes.Text = 'Ligue a hibernacao no botao acima antes de criar horarios.'; return }
     $h1 = HoraValida $tHib.Text; $h2 = HoraValida $tAco.Text
-    if (-not $h1 -or -not $h2) { $lHibRes.ForeColor = $amarelo; $lHibRes.Text = 'Horario invalido. Use o formato HH:MM, por exemplo 23:00.'; return }
-    if ($h1 -eq $h2) { $lHibRes.ForeColor = $amarelo; $lHibRes.Text = 'Os dois horarios nao podem ser iguais.'; return }
+    if (-not $h1 -or -not $h2 -or $h1 -eq $h2) { $lHibRes.ForeColor = $amarelo; $lHibRes.Text = 'Use dois horarios diferentes no formato HH:MM.'; return }
     try {
-        RemoverTarefas
         $u = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $a1 = New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument '/h'
-        $t1 = New-ScheduledTaskTrigger -Daily -At $h1
-        Register-ScheduledTask -TaskName 'Wattcha-Hibernar' -Action $a1 -Trigger $t1 -User $u -Force -ErrorAction Stop | Out-Null
-        $a2 = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit'
-        $t2 = New-ScheduledTaskTrigger -Daily -At $h2
-        $cfg = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable
-        Register-ScheduledTask -TaskName 'Wattcha-Acordar' -Action $a2 -Trigger $t2 -Settings $cfg -User $u -Force -ErrorAction Stop | Out-Null
-        & powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 2>$null | Out-Null
-        & powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
+        $a1 = New-ScheduledTaskAction -Execute 'shutdown.exe' -Argument '/h' -ErrorAction Stop
+        $a2 = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit' -ErrorAction Stop
+        $specs = @{
+            'Wattcha-Hibernar' = @{ At = $h1; Action = $a1; Wake = $false }
+            'Wattcha-Acordar' = @{ At = $h2; Action = $a2; Wake = $true }
+        }
+        foreach ($item in $specs.Values) {
+            $item.Trigger = New-ScheduledTaskTrigger -Daily -At $item.At -ErrorAction Stop
+            $item.Settings = if ($item.Wake) { New-ScheduledTaskSettingsSet -WakeToRun -ErrorAction Stop } else { New-ScheduledTaskSettingsSet -ErrorAction Stop }
+        }
+        $backs = {
+            param($name)
+            if (BuscarTarefaWattcha $name) { Export-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop }
+        }
+        $writer = {
+            param($name)
+            $item = $specs[$name]
+            Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $item.Action -Trigger $item.Trigger -Settings $item.Settings -User $u -Force -ErrorAction Stop
+        }
+        $check = {
+            param($name)
+            $task = BuscarTarefaWattcha $name
+            $item = $specs[$name]
+            if (-not $task -or @($task.Actions).Count -ne 1 -or @($task.Triggers).Count -ne 1) { return $false }
+            $time = [datetime]::Parse($task.Triggers[0].StartBoundary).ToString('HH:mm')
+            return ($task.Actions[0].Execute -eq $item.Action.Execute -and $task.Actions[0].Arguments -eq $item.Action.Arguments -and
+                $time -eq $item.At -and [bool]$task.Settings.WakeToRun -eq $item.Wake -and $task.State -ne 'Disabled')
+        }
+        Update-WattchaSchedulePair $script:TarefasHib $backs $writer $check {
+            param($name,$xml) Register-ScheduledTask -TaskName $name -TaskPath '\' -Xml $xml -Force -ErrorAction Stop
+        } { param($name) RemoverTarefaWattcha $name }
+        # Do not silently alter the user's global wake-timer policy.
         $lHibRes.ForeColor = $verde
-        $lHibRes.Text = 'Pronto! Hiberna as ' + $h1 + ' e religa sozinho as ' + $h2 + ', todos os dias.'
+        $lHibRes.Text = 'Tarefas registradas: ' + $h1 + ' / ' + $h2 + '. Acordar depende de energia, temporizadores e suporte do PC; nao foi testado.'
     } catch {
         $lHibRes.ForeColor = $amarelo
-        $lHibRes.Text = 'Nao consegui agendar: ' + $_.Exception.Message
+        $lHibRes.Text = 'Nao confirmei a agenda: ' + $_.Exception.Message
     }
     AtualizarHib
 })
 $bTiraHor.Add_Click({
     if (-not (ExigeAdmin)) { return }
-    RemoverTarefas
-    $lHibRes.ForeColor = $verde
-    $lHibRes.Text = 'Horarios removidos. A hibernacao continua como estava.'
+    try { RemoverTarefas; $lHibRes.ForeColor = $verde; $lHibRes.Text = 'Horarios removidos.' }
+    catch { $lHibRes.ForeColor = $amarelo; $lHibRes.Text = 'Nao confirmei a remocao completa: ' + $_.Exception.Message }
     AtualizarHib
 })
+
 AtualizarHib
 if (HibLigada) { $pHor.Visible = $true }
 
@@ -1000,15 +1244,19 @@ function AplicarAtualizacao($bytes) {
             return
         }
         $dest = $PSCommandPath
-        Copy-Item -Path $dest -Destination ($dest + '.bak') -Force -ErrorAction SilentlyContinue
-        [IO.File]::WriteAllBytes($dest, $bytes)
+        $metadata = $info
+        Write-WattchaAtomicBytes -Path $dest -Bytes $bytes -KeepBackup -Validate {
+            param([byte[]]$staged)
+            $recusa = ConferirAtualizacao $staged $metadata
+            if ($recusa) { throw ('verificacao do arquivo temporario: ' + $recusa) }
+        }
     } catch { RegistrarAtu ('erro ao instalar: ' + $_.Exception.Message); FimAtu ('Nao consegui instalar a atualizacao: ' + $_.Exception.Message) 'aviso'; return }
     RegistrarAtu ('atualizado para a versao ' + $info.versao + ' (assinatura conferida)')
     $script:atuEstado = 'ocioso'; $script:atuInfo = $null
     $script:bAtu.Text = 'VERIFICAR AGORA'
     $script:abaBtn[4].Text = 'AJUSTES'
     $script:lAtuRes.ForeColor = $script:verde
-    $script:lAtuRes.Text = 'Atualizado para a versao ' + $info.versao + '. Ela vale na proxima vez que o programa abrir.'
+    $script:lAtuRes.Text = 'Atualizado para a versao ' + $info.versao + '. Copia anterior preservada em Wattcha.ps1.bak.'
     if (-not $script:f.Visible) { if (-not $script:souAdmin) { Reiniciar } }
     else {
         $r = [Windows.Forms.MessageBox]::Show('O Wattcha foi atualizado para a versao ' + $info.versao + '. Reiniciar agora para usar?', 'Wattcha', 'YesNo', 'Question')
@@ -1087,31 +1335,60 @@ $tDia.Start()
 
 # ---------------- Historico (por dia) ----------------
 $script:hist = @{}
-function CarregarHist {
-    $script:hist = @{}
-    if (Test-Path $script:arqHist) {
+
+function Read-WattchaHistory([string]$Path) {
+    $history = @{}; $invalid = 0
+    if (-not (Test-Path -LiteralPath $Path)) { return [pscustomobject]@{ Data = $history; Issues = $invalid } }
+    $lines = @(Get-Content -LiteralPath $Path -ErrorAction Stop)
+    $header = '^\s*"?Data"?\s*,\s*"?Seg"?\s*,\s*"?Kwh"?\s*,\s*"?Custo"?\s*$'
+    if ($lines.Count -eq 0 -or $lines[0] -notmatch $header) { return [pscustomobject]@{ Data = $history; Issues = 1 } }
+    foreach ($line in ($lines | Select-Object -Skip 1)) {
+        $m = [regex]::Match($line, '^\s*"?(\d{4}-\d{2}-\d{2})"?\s*,\s*"?(\d+(?:\.\d+)?)"?\s*,\s*"?(\d+(?:\.\d+)?)"?\s*,\s*"?(\d+(?:\.\d+)?)"?\s*$')
+        if (-not $m.Success) { $invalid++; continue }
         try {
-            foreach ($r in (Import-Csv -Path $script:arqHist)) {
-                $script:hist[[string]$r.Data] = [pscustomobject]@{
-                    Data = [string]$r.Data
-                    Seg = [double]::Parse($r.Seg, $script:inv)
-                    Kwh = [double]::Parse($r.Kwh, $script:inv)
-                    Custo = [double]::Parse($r.Custo, $script:inv)
-                }
-            }
-        } catch {}
+            $culture = [Globalization.CultureInfo]::InvariantCulture
+            [void][datetime]::ParseExact($m.Groups[1].Value, 'yyyy-MM-dd', $culture)
+            $seg = [double]::Parse($m.Groups[2].Value, $culture); $kWh = [double]::Parse($m.Groups[3].Value, $culture)
+            $cost = [double]::Parse($m.Groups[4].Value, $culture)
+            if ($seg -gt 90000 -or [double]::IsInfinity($kWh) -or [double]::IsInfinity($cost)) { throw 'linha invalida' }
+            $key = $m.Groups[1].Value
+            $history[$key] = [pscustomobject]@{ Data = $key; Seg = $seg; Kwh = $kWh; Custo = $cost }
+        } catch { $invalid++ }
+    }
+    return [pscustomobject]@{ Data = $history; Issues = $invalid }
+}
+function CarregarHist {
+    $script:hist = @{}; $script:histInvalid = $false
+    try {
+        $primary = Read-WattchaHistory $script:arqHist
+        $script:hist = $primary.Data
+        if ($primary.Issues -or -not (Test-Path -LiteralPath $script:arqHist)) {
+            $script:histInvalid = $true
+            $back = Read-WattchaHistory ($script:arqHist + '.bak')
+            foreach ($day in $back.Data.Keys) { if (-not $script:hist.ContainsKey($day)) { $script:hist[$day] = $back.Data[$day] } }
+            if ($primary.Issues) { AvisarFalhaDados ('Historico: ' + $primary.Issues + ' linha(s) invalida(s); demais dados preservados.') }
+        }
+    } catch {
+        $script:histInvalid = $true
+        $script:noSaveHistory = $true
+        AvisarFalhaDados 'Historico ilegivel. A copia existente nao sera sobrescrita nesta sessao.'
     }
 }
 function SalvarHist {
+    if ($script:noSaveHistory) { return }
     try {
-        $linhas = @()
-        foreach ($k in ($script:hist.Keys | Sort-Object)) {
+        $rows = @(foreach ($k in ($script:hist.Keys | Sort-Object)) {
             $r = $script:hist[$k]
-            $linhas += [pscustomobject]@{ Data = $r.Data; Seg = $r.Seg.ToString('0.##', $script:inv); Kwh = $r.Kwh.ToString('0.#####', $script:inv); Custo = $r.Custo.ToString('0.#####', $script:inv) }
+            [pscustomobject]@{ Data = $r.Data; Seg = $r.Seg.ToString('0.##', $script:inv); Kwh = $r.Kwh.ToString('0.########', $script:inv); Custo = $r.Custo.ToString('0.########', $script:inv) }
+        })
+        if ($rows.Count) {
+            $contents = ($rows | ConvertTo-Csv -NoTypeInformation) -join [Environment]::NewLine
+            Write-WattchaAtomicText $script:arqHist $contents -PreserveBackup:$script:histInvalid
+            $script:histInvalid = $false
         }
-        if ($linhas.Count -gt 0) { $linhas | Export-Csv -Path $script:arqHist -NoTypeInformation -Encoding UTF8 }
-    } catch {}
+    } catch { AvisarFalhaDados 'Nao consegui salvar o historico; nenhum arquivo valido foi apagado.' }
 }
+
 function AtualizarHistorico {
     $script:lv.BeginUpdate()
     $script:lv.Items.Clear()
@@ -1119,10 +1396,11 @@ function AtualizarHistorico {
     $hojeTxt = (Get-Date).ToString('yyyy-MM-dd')
     foreach ($k in ($script:hist.Keys | Sort-Object -Descending)) {
         $r = $script:hist[$k]
-        if ($r.Seg -lt 60) { continue }
+        if ($r.Seg -le 0) { continue }
         $d = [datetime]::ParseExact($r.Data, 'yyyy-MM-dd', $script:inv)
         $etq = $d.ToString('dd/MM/yyyy')
         if ($r.Data -eq $hojeTxt) { $etq = $etq + ' (hoje)' }
+        if ($r.Seg -lt 23.9 * 3600) { $etq += ' [parcial]' }
         $hh = [int][math]::Floor($r.Seg / 3600.0)
         $mm = [int][math]::Floor(($r.Seg % 3600.0) / 60.0)
         $mediaW = $r.Kwh * 1000.0 / ($r.Seg / 3600.0)
@@ -1140,61 +1418,154 @@ function AtualizarHistorico {
         $script:lHistTotal.Text = 'Clique em INICIAR na tela AO VIVO para comecar a registrar.'
     } else {
         $script:lHistMedia.Text = ('{0:N2} kWh  =  {1} por dia' -f ($totK / $nDias), (Reais ($totC / $nDias)))
-        $script:lHistTotal.Text = ('Dias medidos: {0}   |   Total: {1:N2} kWh  =  {2}' -f $nDias, $totK, (Reais $totC))
+        $script:lHistTotal.Text = ('Dias com registro (inclusive parciais): {0}   |   Total: {1:N2} kWh  =  {2}' -f $nDias, $totK, (Reais $totC))
     }
 }
 $bApagaHist.Add_Click({
     $r = [Windows.Forms.MessageBox]::Show('Apagar TODO o historico de consumo? Isso nao pode ser desfeito.', 'Apagar historico', 'YesNo', 'Warning')
-    if ($r -eq 'Yes') { $script:hist = @{}; SalvarHist; Remove-Item -Path $arqHist -Force -ErrorAction SilentlyContinue; AtualizarHistorico }
+    if ($r -eq 'Yes') {
+        try {
+            foreach ($file in @($script:arqHist, ($script:arqHist + '.bak'))) {
+                if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -ErrorAction Stop }
+            }
+            $script:hist = @{}; $script:noSaveHistory = $false; AtualizarHistorico
+        } catch { AvisarFalhaDados 'Nao confirmei a remocao completa do historico.' }
+    }
 })
 CarregarHist
 
 # ---------------- Logica do medidor ----------------
 $script:rodando = $false
-$script:soma = 0.0; $script:n = 0; $script:min = 99999.0; $script:max = 0.0
-$script:kwh = 0.0; $script:inicio = $null; $script:ultimo = $null; $script:custoMes = 0.0; $script:mediaW = 0.0
+
+$script:segundos = 0.0; $script:n = 0; $script:min = 99999.0; $script:max = 0.0
+$script:kwh = 0.0; $script:custoAc = 0.0; $script:inicio = $null; $script:ultimo = $null; $script:custoMes = 0.0; $script:mediaW = 0.0
 $script:contaTick = 0
-
+$script:sampleJob = $null; $script:lastReading = $null
+function Get-WattchaIntervals([datetimeoffset]$Start, [datetimeoffset]$End, [double]$Watts, [double]$Rate,
+                              [TimeZoneInfo]$Zone = [TimeZoneInfo]::Local, [int]$MaxGap = 30) {
+    if ($End -le $Start -or ($End - $Start).TotalSeconds -gt $MaxGap) { return }
+    if ($Watts -lt 0 -or $Rate -lt 0 -or [double]::IsNaN($Watts) -or [double]::IsInfinity($Watts) -or
+        [double]::IsNaN($Rate) -or [double]::IsInfinity($Rate)) { return }
+    $p = $Start
+    while ($p -lt $End) {
+        $local = [TimeZoneInfo]::ConvertTime($p, $Zone)
+        $mid = [datetime]::SpecifyKind($local.Date.AddDays(1), [DateTimeKind]::Unspecified)
+        while ($Zone.IsInvalidTime($mid)) { $mid = $mid.AddMinutes(1) }
+        $offset = $Zone.GetUtcOffset($mid)
+        if ($Zone.IsAmbiguousTime($mid)) { $offset = ($Zone.GetAmbiguousTimeOffsets($mid) | Sort-Object -Descending | Select-Object -First 1) }
+        $boundary = [datetimeoffset]::new($mid, $offset)
+        $next = if ($boundary -gt $p -and $boundary -lt $End) { $boundary } else { $End }
+        $sec = ($next - $p).TotalSeconds; $kw = $Watts * $sec / 3600000.0
+        [pscustomobject]@{ Data = $local.ToString('yyyy-MM-dd'); Seg = $sec; Kwh = $kw; Custo = $kw * $Rate }
+        $p = $next
+    }
+}
+function Start-WattchaSample($Hardware, $Monitor, $Calibration, [string]$Worker) {
+    $engine = [PowerShell]::Create()
+    try {
+        [void]$engine.AddScript($Worker).AddArgument($Hardware).AddArgument($Monitor).AddArgument($Calibration)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        return @{ Engine = $engine; Pending = $engine.BeginInvoke(); Clock = $clock; Cancel = $null; Stale = $false }
+    } catch { $engine.Dispose(); throw }
+}
+function Get-WattchaSampleResult($Job, [long]$DeadlineMs = 4500) {
+    if ($Job.Stale) {
+        if ($Job.Cancel -and -not $Job.Cancel.IsCompleted) { return @{ Status = 'stopping' } }
+        if (-not $Job.Pending.IsCompleted) { return @{ Status = 'stopping' } }
+        try { if ($Job.Cancel) { $Job.Engine.EndStop($Job.Cancel) } } catch {}
+        try { $null = $Job.Engine.EndInvoke($Job.Pending) } catch {}
+        $Job.Engine.Dispose()
+        return @{ Status = 'discarded' }
+    }
+    if ($Job.Clock.ElapsedMilliseconds -gt $DeadlineMs) {
+        $Job.Stale = $true
+        try { $Job.Cancel = $Job.Engine.BeginStop($null, $null) } catch {}
+        return @{ Status = 'timeout' }
+    }
+    if (-not $Job.Pending.IsCompleted) { return @{ Status = 'pending' } }
+    try {
+        $out = @($Job.Engine.EndInvoke($Job.Pending))
+        if ($out.Count -ne 1 -or $null -eq $out[0].PSObject.Properties['Parede']) { return @{ Status = 'error' } }
+        return @{ Status = 'ready'; Value = $out[0] }
+    } catch { return @{ Status = 'error' } }
+    finally { $Job.Engine.Dispose() }
+}
+$script:sampleWorker = 'param($hardware,$monitor,$calibration); foreach ($entry in $hardware.GetEnumerator()) { Set-Variable -Scope Script -Name $entry.Key -Value $entry.Value }'
+foreach ($name in @('Read-WattchaNvidia','Get-WattchaGpuPower','Medir')) {
+    $script:sampleWorker += [Environment]::NewLine + 'function ' + $name + ' { ' + (Get-Command $name).ScriptBlock.ToString() + ' }'
+}
+$script:sampleWorker += [Environment]::NewLine + 'Medir $monitor $calibration'
+$script:hardwareSample = @{
+    cpuOcioso = $cpuOcioso; tdp = $tdp; smi = $smi; gpuOciosa = $gpuOciosa; gpuMax = $gpuMax
+    ramW = $ramW; discosW = $discosW; baseW = $baseW; eficiencia = $eficiencia
+}
 $timer = New-Object Windows.Forms.Timer
-$timer.Interval = 2000
-
-$tick = {
-    $tarifa = Numero $tTarifa.Text 1.086
-    $horas = Numero $tHoras.Text 24; if ($horas -gt 24 -or $horas -le 0) { $horas = 24 }
-    $mon = Numero $tMonitor.Text 0
-    $m = Medir $mon
-    $agora = Get-Date
-    $dt = ($agora - $script:ultimo).TotalSeconds; $script:ultimo = $agora
-    if ($dt -gt 30 -or $dt -lt 0) { $dt = 0 }     # PC hibernou ou relogio mudou: nao conta esse intervalo
-    $inc = ($m.Parede / 1000.0) * ($dt / 3600.0)
-    $script:kwh += $inc
-    $script:soma += $m.Parede; $script:n++
-    if ($m.Parede -lt $script:min) { $script:min = $m.Parede }
-    if ($m.Parede -gt $script:max) { $script:max = $m.Parede }
-    $media = $script:soma / $script:n; $script:mediaW = $media
-
-    # historico do dia
-    $chave = $agora.ToString('yyyy-MM-dd')
-    if (-not $script:hist.ContainsKey($chave)) { $script:hist[$chave] = [pscustomobject]@{ Data = $chave; Seg = 0.0; Kwh = 0.0; Custo = 0.0 } }
-    $rh = $script:hist[$chave]
-    $rh.Seg += $dt; $rh.Kwh += $inc; $rh.Custo += ($inc * $tarifa)
-    $script:contaTick++
+$timer.Interval = 250
+$script:samplePeriod = 2000
+$script:nextSample = [datetimeoffset]::MinValue
+function AplicarLeituraWattcha($m, $tarifa, $horas) {
+    $agora = [datetimeoffset]$m.At
+    if ($script:ultimo -and $script:lastReading) {
+        $segments = @(Get-WattchaIntervals $script:ultimo $agora $script:lastReading.Parede $script:lastReading.Rate)
+        foreach ($seg in $segments) {
+            $script:kwh += $seg.Kwh; $script:segundos += $seg.Seg; $script:custoAc += $seg.Custo
+            if (-not $script:hist.ContainsKey($seg.Data)) {
+                $script:hist[$seg.Data] = [pscustomobject]@{ Data = $seg.Data; Seg = 0.0; Kwh = 0.0; Custo = 0.0 }
+            }
+            $rh = $script:hist[$seg.Data]
+            $rh.Seg += $seg.Seg; $rh.Kwh += $seg.Kwh; $rh.Custo += $seg.Custo
+        }
+    }
+    $m | Add-Member -NotePropertyName Rate -NotePropertyValue $tarifa -Force
+    $script:lastReading = $m; $script:ultimo = $agora
+    $script:n++; $script:min = [math]::Min($script:min, $m.Parede); $script:max = [math]::Max($script:max, $m.Parede)
+    $media = if ($script:segundos -gt 0) { $script:kwh * 3600000.0 / $script:segundos } else { $m.Parede }
+    $script:mediaW = $media; $script:contaTick++
     if ($script:contaTick % 15 -eq 0) { SalvarHist; SalvarCfg }
-
     $kwhMes = $media / 1000.0 * $horas * 30
     $script:custoMes = $kwhMes * $tarifa
-    $lMes.Text = Reais $script:custoMes
-    $lKwhMes.Text = ('{0:N1} kWh por mes' -f $kwhMes)
-    $lAgora.Text = ('{0:N0} W' -f $m.Parede)
-    $lMedia.Text = ('{0:N0} W' -f $media)
+    $lMes.Text = Reais $script:custoMes; $lKwhMes.Text = ('{0:N1} kWh estimados/mes' -f $kwhMes)
+    $lAgora.Text = ('~{0:N0} W' -f $m.Parede); $lMedia.Text = ('~{0:N0} W' -f $media)
     $lDia.Text = Reais ($media / 1000.0 * $horas * $tarifa)
-    $lKwhAc.Text = ('{0:N3} kWh' -f $script:kwh)
-    $lCustoAc.Text = Reais ($script:kwh * $tarifa)
-    $dur = $agora - $script:inicio
-    $dH = [int][math]::Floor($dur.TotalHours); $dM = [int]$dur.Minutes; $dS = [int]$dur.Seconds
-    $lDetalhe.Text = ('Medindo ha {0:00}:{1:00}:{2:00}   |   minimo {3:N0} W, maximo {4:N0} W' -f $dH, $dM, $dS, $script:min, $script:max) + "`r`n" + ('Processador {0:N0}% (~{1:N0} W)   |   Video ~{2:N0} W ({3})' -f $m.Carga, $m.CpuW, $m.GpuW, $m.Fonte)
+    $lKwhAc.Text = ('{0:N3} kWh' -f $script:kwh); $lCustoAc.Text = Reais $script:custoAc
+    $cpuText = if ($null -eq $m.Carga) { 'CPU sem leitura' } else { ('CPU {0:N0}% (Windows)' -f $m.Carga) }
+    $lDetalhe.Text = ('Ultima leitura {0:HH:mm:ss} | tomada estimada | {1} ~{2:N0} W' -f $agora, $cpuText, $m.CpuW) +
+        [Environment]::NewLine + ('GPU {0:N0} W ({1}) | tempo coberto: {2:N1} min' -f $m.GpuW, $m.Fonte, ($script:segundos / 60))
     if ($script:pHist.Visible -and ($script:contaTick % 5 -eq 0)) { AtualizarHistorico }
-    try { $script:ni.Text = ('Wattcha: {0:N0} W | hoje {1}' -f $m.Parede, (Reais $rh.Custo)) } catch {}
+    try {
+        $day = $script:hist[$agora.ToString('yyyy-MM-dd')]
+        $dayCost = if ($day) { $day.Custo } else { 0 }
+        $script:ni.Text = ('Wattcha: ~{0:N0} W | hoje {1}' -f $m.Parede, (Reais $dayCost))
+    } catch {}
+}
+$tick = {
+    if ($script:sampleJob) {
+        $result = Get-WattchaSampleResult $script:sampleJob
+        if ($result.Status -in @('pending','stopping')) { return }
+        if ($result.Status -eq 'timeout') {
+            $script:lastReading = $null; $script:ultimo = $null
+            $script:lDetalhe.Text = 'Leitura atrasou; mantendo a ultima leitura exibida. Nenhum consumo foi somado neste intervalo.'
+            return
+        }
+        $script:sampleJob = $null
+        if (-not $script:rodando) { $script:timer.Stop(); return }
+        if ($result.Status -eq 'ready') {
+            $tarifa = Numero $tTarifa.Text 1.086
+            $horas = Numero $tHoras.Text 24; if ($horas -gt 24 -or $horas -le 0) { $horas = 24 }
+            AplicarLeituraWattcha $result.Value $tarifa $horas
+        } else {
+            $script:lastReading = $null; $script:ultimo = $null
+            $script:lDetalhe.Text = 'Sem amostra nova. Ultima leitura exibida mantida; intervalo nao contado.'
+        }
+    }
+    if (-not $script:rodando -or [datetimeoffset]::Now -lt $script:nextSample) { return }
+    $script:nextSample = [datetimeoffset]::Now.AddMilliseconds($script:samplePeriod)
+    try {
+        $mon = Numero $tMonitor.Text 0
+        $cal = Numero $tCalibracao.Text 100
+        if ($cal -lt 50 -or $cal -gt 200) { $cal = 100 }
+        $script:sampleJob = Start-WattchaSample $script:hardwareSample $mon ($cal / 100.0) $script:sampleWorker
+    } catch { $script:lDetalhe.Text = 'Nao foi possivel iniciar uma nova leitura.'; $script:lastReading = $null; $script:ultimo = $null }
 }
 $timer.Add_Tick($tick)
 
@@ -1209,8 +1580,8 @@ function Salvar {
 function IniciarMedicao {
     if ($script:rodando) { return }
     $script:rodando = $true
-    $script:soma = 0.0; $script:n = 0; $script:min = 99999.0; $script:max = 0.0; $script:kwh = 0.0
-    $script:inicio = Get-Date; $script:ultimo = $script:inicio
+    $script:segundos = 0.0; $script:n = 0; $script:min = 99999.0; $script:max = 0.0; $script:kwh = 0.0
+    $script:inicio = [datetimeoffset]::Now; $script:ultimo = $null; $script:lastReading = $null; $script:kwh = 0.0; $script:custoAc = 0.0; $script:nextSample = [datetimeoffset]::MinValue
     $script:btn.Text = 'PARAR'; $script:btn.BackColor = $script:rosa
     $script:lDetalhe.Text = 'Medindo... os valores aparecem em instantes.'
     $script:timer.Start()
@@ -1218,7 +1589,10 @@ function IniciarMedicao {
 }
 function PararMedicao {
     if (-not $script:rodando) { return }
-    $script:timer.Stop(); $script:rodando = $false
+    $script:rodando = $false
+    if ($script:sampleJob) {
+        if (-not $script:sampleJob.Stale) { $script:sampleJob.Stale = $true; try { $script:sampleJob.Cancel = $script:sampleJob.Engine.BeginStop($null,$null) } catch {} }
+    } else { $script:timer.Stop() }
     $script:btn.Text = 'INICIAR'; $script:btn.BackColor = $script:amarelo
     SalvarHist; Salvar
     $script:lDetalhe.Text = ($script:lDetalhe.Text + "`r`nParado. Resumo salvo em wattcha-medicao.txt (Area de Trabalho).")
@@ -1248,7 +1622,7 @@ $ni.Icon = $icone; $ni.Text = 'Wattcha - energia do PC'; $ni.Visible = $true
 function EsconderJanela {
     $script:f.WindowState = [Windows.Forms.FormWindowState]::Normal
     $script:f.Hide()
-    $script:timer.Interval = 5000
+    $script:samplePeriod = 5000
     if (-not $script:avisouBandeja) {
         $script:avisouBandeja = $true
         try { $script:ni.ShowBalloonTip(3000, 'Wattcha', 'Continua rodando aqui perto do relogio. Clique duas vezes no icone para abrir.', [Windows.Forms.ToolTipIcon]::Info) } catch {}
@@ -1259,7 +1633,7 @@ function AbrirJanela {
     $script:f.ShowInTaskbar = $true
     $script:f.Show()
     $script:f.WindowState = [Windows.Forms.FormWindowState]::Normal
-    $script:timer.Interval = 2000
+    $script:samplePeriod = 2000
     $script:f.TopMost = $true; $script:f.TopMost = $false
     $script:f.Activate()
 }
@@ -1271,7 +1645,10 @@ $ni.Add_DoubleClick({ AbrirJanela })
 
 $tEvento = New-Object Windows.Forms.Timer
 $tEvento.Interval = 700
-$tEvento.Add_Tick({ try { if ($evAbrir -and $evAbrir.WaitOne(0)) { AbrirJanela } } catch {} })
+$tEvento.Add_Tick({
+    if ($evQuit -and $evQuit.WaitOne(0)) { $script:sair = $true; $f.Close(); return }
+    try { if ($evAbrir -and $evAbrir.WaitOne(0)) { AbrirJanela } } catch {}
+})
 $tEvento.Start()
 
 $f.Add_Resize({
@@ -1285,10 +1662,12 @@ $f.Add_FormClosing({
         return
     }
     $timer.Stop(); $tEvento.Stop()
+    if ($script:sampleJob -and -not $script:sampleJob.Stale) { try { [void]$script:sampleJob.Engine.BeginStop($null,$null) } catch {} }
     if ($script:rodando -and -not $Segundo -and -not $script:autoMedicao) { Salvar }
     SalvarHist; SalvarCfg
     try { $ni.Visible = $false; $ni.Dispose() } catch {}
     try { $script:mutex.ReleaseMutex() } catch {}
+    if ($evQuit) { $evQuit.Dispose() }
 })
 $f.Add_Shown({
     if ($Medir -and -not $Segundo) { IniciarMedicao }
