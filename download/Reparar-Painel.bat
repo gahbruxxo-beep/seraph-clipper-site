@@ -11,15 +11,16 @@ if not exist ".venv\Scripts\python.exe" (
 )
 echo Conferindo as bibliotecas do Visus Clipper. Pode levar alguns minutos...
 ".venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check psutil==7.2.2
+if errorlevel 1 goto sem_internet
 ".venv\Scripts\python.exe" scripts\atualizar_instalacao.py --pasta . --dependencias
 if errorlevel 1 goto sem_internet
-if exist work\atualizar_pip.flag del work\atualizar_pip.flag
-if exist work\aviso_painel.txt del work\aviso_painel.txt
 echo Conferindo se o painel consegue abrir...
 ".venv\Scripts\python.exe" -W ignore -c "from seraph.web.server import app; print('Painel pronto para abrir.')"
 if errorlevel 1 goto erro_painel
+if exist work\atualizar_pip.flag del work\atualizar_pip.flag
+if exist work\aviso_painel.txt del work\aviso_painel.txt
 call painel.bat
-exit /b 0
+exit /b %ERRORLEVEL%
 
 :sem_internet
 echo.

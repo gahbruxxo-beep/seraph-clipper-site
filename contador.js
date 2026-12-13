@@ -29,16 +29,24 @@
   var ref = '';
   try { ref = document.referrer ? new URL(document.referrer).hostname : ''; } catch (e) { ref = ''; }
   if (ref !== location.hostname) {           // navegar dentro do site não conta como "origem"
-    var origens = [['google', 'google'], ['bing', 'bing'], ['instagram', 'instagram'], ['facebook', 'facebook'],
-      ['fb.', 'facebook'], ['youtube', 'youtube'], ['youtu.be', 'youtube'], ['tiktok', 'tiktok'], ['t.co', 'x'],
-      ['twitter', 'x'], ['x.com', 'x'], ['whatsapp', 'whatsapp'], ['wa.me', 'whatsapp'], ['kick.com', 'kick'],
-      ['twitch', 'twitch'], ['radiowebzs', 'radio-rdw'], ['duckdns', 'voxvisus'], ['github', 'github']];
+    var origens = [
+      ['google.com', 'google'], ['google.com.br', 'google'], ['bing.com', 'bing'],
+      ['instagram.com', 'instagram'], ['facebook.com', 'facebook'], ['fb.com', 'facebook'],
+      ['youtube.com', 'youtube'], ['youtu.be', 'youtube'], ['tiktok.com', 'tiktok'],
+      ['t.co', 'x'], ['twitter.com', 'x'], ['x.com', 'x'], ['whatsapp.com', 'whatsapp'],
+      ['wa.me', 'whatsapp'], ['kick.com', 'kick'], ['twitch.tv', 'twitch'],
+      ['radiowebzs.com.br', 'radio-rdw'], ['voxvisus.duckdns.org', 'voxvisus'], ['github.com', 'github']
+    ];
     var origem = ref ? 'outro' : 'direto';
-    for (var i = 0; i < origens.length; i++) if (ref.indexOf(origens[i][0]) !== -1) { origem = origens[i][1]; break; }
+    for (var i = 0; i < origens.length; i++) {
+      var dominio = origens[i][0];
+      if (ref === dominio || ref.endsWith('.' + dominio)) { origem = origens[i][1]; break; }
+    }
     chaves.push('o:' + origem);
   }
   try {                                      // visitante do dia: só um aviso "já contei hoje" no aparelho
-    var hoje = new Date().toISOString().slice(0, 10);
+    var partes = new Intl.DateTimeFormat('en', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+    var hoje = ['year', 'month', 'day'].map(function (t) { return partes.find(function (p) { return p.type === t; }).value; }).join('-');
     if (localStorage.getItem('visus_contado') !== hoje) {
       localStorage.setItem('visus_contado', hoje);
       chaves.push('u:site');
@@ -65,12 +73,17 @@
   document.addEventListener('click', function (ev) {
     var a = ev.target.closest && ev.target.closest('a[href]');
     if (!a) return;
+    var nome = a.getAttribute('data-download');
+    if (nome && ['clipper', 'clipper-atualizador', 'visustv-android', 'visustv-roku', 'visustv-pc', 'wattcha'].includes(nome)) {
+      enviar(['d:' + nome]); // registra início do download por clique, não conclusão
+      return;
+    }
     var href = a.getAttribute('href') || '';
     for (var i = 0; i < NOMES.length; i++) if (NOMES[i][0].test(href)) { enviar(['d:' + NOMES[i][1]]); return; }
     var host = '';
     try { host = new URL(a.href).hostname; } catch (e) { return; }
     if (host && host !== location.hostname) {
-      var proj = /radiowebzs/.test(host) ? 'radio-rdw' : /duckdns/.test(host) ? 'voxvisus' : /painel\./.test(host) ? 'painel-clipper' : '';
+      var proj = (host === 'radiowebzs.com.br' || host === 'www.radiowebzs.com.br') ? 'radio-rdw' : host === 'voxvisus.duckdns.org' ? 'voxvisus' : host === 'painel.visusclipper.online' ? 'painel-clipper' : '';
       if (proj) enviar(['l:' + proj]);
     }
   }, true);

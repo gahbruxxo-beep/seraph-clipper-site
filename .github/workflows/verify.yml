@@ -9,4 +9,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/verificar_pacote.py
-      - run: node --check inicio.js && node --check sw.js
+      - run: python scripts/testar_portal.py
+      - run: node --check inicio.js && node --check contador.js && node --check sw.js
+      - run: node --test scripts/contador.test.mjs

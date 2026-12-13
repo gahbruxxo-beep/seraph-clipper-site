@@ -66,8 +66,8 @@ main{max-width:1180px;margin:0 auto;padding:0 clamp(16px,4vw,48px)}
 .nota{color:var(--muted);font-size:.85rem;margin-top:14px}
 
 /* revelar ao rolar */
-.revela{opacity:0;transform:translateY(30px);transition:opacity .8s,transform .8s}
-.revela.visivel{opacity:1;transform:none}
+.com-revelacao .revela{opacity:0;transform:translateY(30px);transition:opacity .8s,transform .8s}
+.com-revelacao .revela.visivel,.com-revelacao .revela:focus-within{opacity:1;transform:none}
 .previa.revela{transition-delay:.15s}
 .previa{display:flex;justify-content:center}
 
@@ -154,7 +154,7 @@ main{max-width:1180px;margin:0 auto;padding:0 clamp(16px,4vw,48px)}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
-  .revela,.msg{opacity:1;transform:none}
+  .com-revelacao .revela,.msg{opacity:1;transform:none}
 }
 
 /* prévia Wattcha */

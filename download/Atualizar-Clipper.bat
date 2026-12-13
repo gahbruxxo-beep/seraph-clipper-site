@@ -13,6 +13,7 @@ set "VISUS_UPDATE_SCRIPT=%TEMP%\visus-atualizar-%RANDOM%-%RANDOM%.py"
 echo Baixando o atualizador...
 powershell -NoProfile -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://visusclipper.online/download/atualizar_instalacao_c4c59f39db48ef18.py' -OutFile $env:VISUS_UPDATE_SCRIPT; if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:VISUS_UPDATE_SCRIPT).Hash -ne 'c4c59f39db48ef18b120029fc24bb5186266f2a22a66c274dba128381398a906') { throw 'O atualizador baixado falhou na verificacao de integridade.' }"
 if errorlevel 1 (
+  if exist "%VISUS_UPDATE_SCRIPT%" del "%VISUS_UPDATE_SCRIPT%"
   echo Nao foi possivel baixar ou conferir o atualizador. Nenhum arquivo do programa foi alterado.
   pause
   exit /b 1
