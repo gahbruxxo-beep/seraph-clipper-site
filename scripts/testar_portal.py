@@ -40,8 +40,7 @@ assert android['versionCode'] > 0
 pc = visus['pc']
 assert urlsplit(pc['url']).hostname == 'github.com' and len(bytes.fromhex(pc['sha256'])) == 32
 
-with ZipFile(ROOT / 'download/RokuVisusTV.zip') as z:
-    assert z.testzip() is None and any(n.split('/')[-1] == 'manifest' for n in z.namelist())
+assert not (ROOT / 'download/RokuVisusTV.zip').exists()
 wattcha = carregar('wattcha/versao.json')
 digest('wattcha/Wattcha.ps1', wattcha['sha256'])
 assert len(b64decode(wattcha['assinatura'], validate=True)) >= 128
@@ -59,4 +58,4 @@ for p in sorted(ROOT.glob('*.html')):
             if alvo == p and u.fragment:
                 assert unquote(u.fragment) in parser.ids, (p.name, link)
             contagem += 1
-print(f'Distribuição Android, Roku, Wattcha, manifesto Windows e {contagem} referências locais: OK')
+print(f'Distribuição Android, Wattcha, manifesto Windows e {contagem} referências locais (Roku pela loja): OK')
